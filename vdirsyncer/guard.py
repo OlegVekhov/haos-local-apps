@@ -36,17 +36,38 @@ async def blocked(action, owner):
     return False
 
 
-def install(sync, owner):
+def install(sync, owner, replies=None):
     original = sync.Action.run
 
     async def guarded(self, a, b, conflict_resolution, partial_sync):
         if self.dest is a:
             with self.auto_rollback(a, b):
+                if replies and isinstance(self, sync.Update) and foreign(self.item.raw, owner):
+                    from vdirsyncer.vobject import Item
+                    meta = a.status.get_new(self.ident)
+                    current, etag = await a.storage.get(meta.href)
+                    if not etag or etag != meta.etag:
+                        raise RuntimeError("Invitation changed; defer reply")
+                    merged = replies.merge(meta.href, current.raw, self.item.raw)
+                    if merged is not None:
+                        self.item = Item(merged)
+                        await original(self, a, b, conflict_resolution, partial_sync)
+                        replies.remember(meta.href, merged)
+                        print("Invitation guard: participation updated", flush=True)
+                        return
+                    self.rollback(a, b)
+                    print("Invitation guard: skipped Update", flush=True)
+                    return
                 if await blocked(self, owner):
                     self.rollback(a, b)
                     print("Invitation guard: skipped", type(self).__name__, flush=True)
                     return
-        return await original(self, a, b, conflict_resolution, partial_sync)
+        result = await original(self, a, b, conflict_resolution, partial_sync)
+        if replies and self.dest is b and hasattr(self, "item"):
+            source = a.status.get_new(self.ident)
+            if source and foreign(self.item.raw, owner):
+                replies.remember(source.href, self.item.raw)
+        return result
 
     sync.Action.run = guarded
 
@@ -73,6 +94,11 @@ if __name__ == "__main__":
         owner = args["username"]
         if args["type"] != "caldav" or not re.fullmatch(r"[^@\s]+@[^@\s]+", owner):
             raise SystemExit("Guard requires a CalDAV email username")
-        install(sync, owner)
+        from reply import Replies
+        replies = None
+        if policy.with_name("enable-replies-" + pair).is_file():
+            replies = Replies(policy.with_name("invitation-replies.sqlite"), owner, pair)
+            print("Invitation replies enabled", flush=True)
+        install(sync, owner, replies)
         print("Invitation guard active on side A", flush=True)
     sys.exit(app())
