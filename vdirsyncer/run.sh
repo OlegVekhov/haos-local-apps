@@ -42,7 +42,7 @@ shift
 while true; do
     if ! is_stopped; then
         log "Sync $first..."
-        vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "$first"
+        python3 /guard.py -c "$VDIRSYNCER_CONFIG" sync "$first"
         if ! is_stopped; then
             log "Remove METHOD lines..."
             if [ -d "$VDIR_DIR" ]; then
@@ -51,7 +51,7 @@ while true; do
             for pair do
                 is_stopped && break
                 log "Sync $pair..."
-                vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "$pair"
+                python3 /guard.py -c "$VDIRSYNCER_CONFIG" sync "$pair"
             done
         fi
     fi
