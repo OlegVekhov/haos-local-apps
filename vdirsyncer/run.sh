@@ -22,57 +22,38 @@ if [ ! -f "$VDIRSYNCER_CONFIG" ]; then
     exit 1
 fi
 
-log "Started (stop file: $STOP_FILE)"
+if ! pairs=$(jq -er '
+    select(.remaining_pairs | type == "array")
+    | [.first_pair] + .remaining_pairs
+    | select(all(.[]; type == "string" and test("\\A[A-Za-z0-9_][A-Za-z0-9_.-]*\\z")))
+    | select(length == (unique | length))
+    | .[]
+' /data/options.json); then
+    log "ERROR: Configure first_pair and remaining_pairs with unique pair names"
+    exit 1
+fi
+
+set -f
+# Validated names contain no whitespace. Preserve the configured order.
+set -- $pairs
+first=$1
+shift
 
 while true; do
-    if is_stopped; then
-        sleep "$SYNC_INTERVAL"
-        continue
+    if ! is_stopped; then
+        log "Sync $first..."
+        vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "$first"
+        if ! is_stopped; then
+            log "Remove METHOD lines..."
+            if [ -d "$VDIR_DIR" ]; then
+                find "$VDIR_DIR" -type f -name "*.ics" -exec sed -i '/METHOD:/d' {} \;
+            fi
+            for pair do
+                is_stopped && break
+                log "Sync $pair..."
+                vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "$pair"
+            done
+        fi
     fi
-    
-    log "=== CYCLE START ==="
-    
-    log "Sync yafs..."
-    vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "yafs"
-    
-    if is_stopped; then
-        log "Stopped during cycle"
-        sleep "$SYNC_INTERVAL"
-        continue
-    fi
-    
-    log "Remove METHOD lines..."
-    [ -d "$VDIR_DIR" ] && find "$VDIR_DIR" -type f -name "*.ics" -exec sed -i '/METHOD:/d' {} \;
-    
-    if is_stopped; then
-        log "Stopped during cycle"
-        sleep "$SYNC_INTERVAL"
-        continue
-    fi
-    
-    log "Sync ncfs..."
-    vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "ncfs"
-    
-    if is_stopped; then
-        log "Stopped during cycle"
-        sleep "$SYNC_INTERVAL"
-        continue
-    fi
-    
-    log "Sync cism_nc..."
-    vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "cism_nc"
-    
-    if is_stopped; then
-        log "Stopped during cycle"
-        sleep "$SYNC_INTERVAL"
-        continue
-    fi
-    
-    log "Sync gnc..."
-    vdirsyncer -c "$VDIRSYNCER_CONFIG" sync "gnc"
-    
-    log "=== CYCLE COMPLETE ==="
-    log "Sleeping ${SYNC_INTERVAL}s"
-    
     sleep "$SYNC_INTERVAL"
 done
