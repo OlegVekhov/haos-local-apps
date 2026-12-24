@@ -56,6 +56,11 @@ def personal_copy(raw, uid, owner):
             stack.append(val.upper())
             if stack == ["VCALENDAR", "VEVENT"]:
                 count += 1
+            elif stack == ["VCALENDAR", "VTIMEZONE"] or (
+                stack[:2] == ["VCALENDAR", "VTIMEZONE"] and len(stack) == 3
+                and stack[-1] in {"STANDARD", "DAYLIGHT"}
+            ):
+                continue
             elif stack not in (["VCALENDAR"], ["VCALENDAR", "VEVENT", "VALARM"]):
                 return None
         elif k == "END":
@@ -73,6 +78,17 @@ def personal_copy(raw, uid, owner):
                     r"DT(?:START|END);(?:VALUE=DATE|TZID=[A-Z0-9_+/-]+)", k
                 ):
                     return None
+                if ";TZID=" in k:
+                    if key != name + ";TZID=Europe/Moscow":
+                        return None
+                    from datetime import datetime, timedelta
+                    try:
+                        dt = datetime.strptime(val, "%Y%m%dT%H%M%S")
+                    except ValueError:
+                        return None
+                    if dt.year < 2015:
+                        return None
+                    line = name + ":" + (dt - timedelta(hours=3)).strftime("%Y%m%dT%H%M%SZ")
                 fields[name] = line
     if stack or count != 1 or fields.get("UID") != "UID:" + uid:
         return None
