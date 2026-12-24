@@ -36,10 +36,96 @@ async def blocked(action, owner):
     return False
 
 
-def install(sync, owner, replies=None):
+
+MARK = "X-VDIR-PERSONAL-COPY:1"
+
+
+def personal_copy(raw, uid, owner):
+    """Only a standalone invitation. Rebuild from a narrow list of fields."""
+    if not foreign(raw, owner):
+        return None
+    lines = re.sub(r"\r?\n[ \t]", "", raw).splitlines()
+    out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//VDIR//Mirror//EN"]
+    stack = []
+    fields = {}
+    count = 0
+    for line in lines:
+        key, sep, val = line.partition(":")
+        k = key.upper()
+        if k == "BEGIN":
+            stack.append(val.upper())
+            if stack == ["VCALENDAR", "VEVENT"]:
+                count += 1
+            elif stack not in (["VCALENDAR"], ["VCALENDAR", "VEVENT", "VALARM"]):
+                return None
+        elif k == "END":
+            if not stack or stack.pop() != val.upper():
+                return None
+        elif stack == ["VCALENDAR", "VEVENT"]:
+            name = k.split(";")[0]
+            if name in {"RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"}:
+                return None
+            if name in {"UID", "DTSTART", "DTEND", "DTSTAMP", "SUMMARY",
+                        "DESCRIPTION", "LOCATION", "STATUS", "SEQUENCE"}:
+                if not sep or name in fields:
+                    return None
+                if k != name and not re.fullmatch(
+                    r"DT(?:START|END);(?:VALUE=DATE|TZID=[A-Z0-9_+/-]+)", k
+                ):
+                    return None
+                fields[name] = line
+    if stack or count != 1 or fields.get("UID") != "UID:" + uid:
+        return None
+    if not {"SUMMARY", "DTSTART", "DTEND", "DTSTAMP"} <= fields.keys():
+        return None
+    out.extend(["BEGIN:VEVENT", MARK, "CLASS:PRIVATE", *fields.values(),
+                "END:VEVENT", "END:VCALENDAR"])
+    folded = []
+    for line in out:
+        chunk = ""
+        for ch in line:
+            if len((chunk + ch).encode()) > 75:
+                folded.append(chunk)
+                chunk = " "
+            chunk += ch
+        folded.append(chunk)
+    return "\r\n".join(folded) + "\r\n"
+
+
+async def mirror_item(op, sync, a, owner):
+    if op.dest is not a or not isinstance(op, (sync.Upload, sync.Update)):
+        return None
+    meta = a.status.get_new(op.ident)
+    if isinstance(op, sync.Update):
+        if not meta or not meta.href:
+            return None
+        old, etag = await a.storage.get(meta.href)
+        lines = old.raw.splitlines()
+        if (not etag or etag != meta.etag or MARK not in lines
+                or "UID:" + op.ident not in lines
+                or re.search(r"(?im)^(?:[\w-]+\.)?(?:ORGANIZER|ATTENDEE)[;:]", old.raw)):
+            return None
+    elif meta is not None:
+        return None
+    return personal_copy(op.item.raw, op.ident, owner)
+
+
+def install(sync, owner, replies=None, mirrors=()):
     original = sync.Action.run
 
     async def guarded(self, a, b, conflict_resolution, partial_sync):
+        if mirrors and self.ident in mirrors:
+            with self.auto_rollback(a, b):
+                copy = await mirror_item(self, sync, a, owner)
+                if copy is None:
+                    self.rollback(a, b)
+                    print("Personal copy: protected", flush=True)
+                    return
+                from vdirsyncer.vobject import Item
+                self.item = Item(copy)
+                await original(self, a, b, conflict_resolution, partial_sync)
+                print("Personal copy: processed", flush=True)
+                return
         if self.dest is a:
             with self.auto_rollback(a, b):
                 if replies and isinstance(self, sync.Update) and foreign(self.item.raw, owner):
@@ -99,6 +185,13 @@ if __name__ == "__main__":
         if policy.with_name("enable-replies-" + pair).is_file():
             replies = Replies(policy.with_name("invitation-replies.sqlite"), owner, pair)
             print("Invitation replies enabled", flush=True)
-        install(sync, owner, replies)
+        selected = policy.with_name("personal-copies-" + pair + ".json")
+        mirrors = json.loads(selected.read_text()) if selected.exists() else []
+        if not isinstance(mirrors, list) or not all(
+            isinstance(u, str) and re.fullmatch(r"[a-zA-Z0-9_.@+-]{1,200}", u)
+            for u in mirrors
+        ):
+            raise SystemExit("Invalid personal copy UID list")
+        install(sync, owner, replies, frozenset(mirrors))
         print("Invitation guard active on side A", flush=True)
     sys.exit(app())
